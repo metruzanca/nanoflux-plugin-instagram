@@ -33,6 +33,8 @@ https://www.instagram.com/<handle>
 ## Notes
 
 - Only recent posts are fetched. There is no "load older items" paging.
+- Reels and other video posts play in an embedded Instagram player in the item
+  modal. A carousel shows only its cover image.
 - Login-restricted, age-gated, and private profiles are not supported.
 - Instagram blocks many datacenter IP ranges; a 401/429 may mean the host's
   egress IP is blocked.

@@ -14,6 +14,8 @@ back empty rather than erroring.
   recent slice of a profile anonymously, so older posts are not available.
 - No network request is made per post; media and captions come from the single
   profile-page response.
+- Reels and other video posts open in an embedded Instagram player in the item
+  modal. Photos keep their normal image view.
 
 ## Quirks
 
@@ -26,9 +28,11 @@ back empty rather than erroring.
 - **A post's link uses its shortcode.** Media ids are encoded into Instagram's
   URL-safe shortcode form to build the permalink; a post whose id cannot be
   parsed is skipped.
+- **A carousel shows its cover only.** The grid carries every slide, but the
+  plugin stores one item per post; the additional slides are not expanded.
 
 ## Filtering
 
 Items carry the caption as their title (first line, clamped) and body, so the
-`title` and `summary` filter fields work as usual. There are no site-specific
-categories.
+`title` and `summary` filter fields work as usual. Video posts also carry the
+core `type:video` label.

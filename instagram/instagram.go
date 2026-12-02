@@ -68,6 +68,8 @@ type Plugin struct{}
 var (
 	_ pluginapi.Fetcher      = Plugin{}
 	_ pluginapi.IconProvider = Plugin{}
+	_ pluginapi.Renderer     = Plugin{}
+	_ pluginapi.Decoration   = Plugin{}
 )
 
 // Icon returns the built-in Instagram icon for an Instagram host.
@@ -97,6 +99,9 @@ func (Plugin) Match(u *url.URL, cap pluginapi.Capability) bool {
 		return isProfileURL(u)
 	case pluginapi.CapIcon:
 		return u != nil && isHost(u.Hostname())
+	case pluginapi.CapRender, pluginapi.CapDecorate:
+		kind, _ := mediaLinkURL(u)
+		return kind != ""
 	default:
 		return false
 	}
@@ -138,6 +143,87 @@ func (p Plugin) Fetch(ctx context.Context, req pluginapi.FetchRequest, h plugina
 		Feed:  pluginapi.Feed{Title: displayName(resp.Body, handle), HomeURL: req.URL},
 		Items: posts,
 	}, nil
+}
+
+// Render resolves an Instagram media link to its embeddable player, so a reel
+// or video post opens as played media instead of a still image. A /p/ link is
+// embedded only when the item is known to be a video, since most /p/ links are
+// photos that should keep their image view.
+func (Plugin) Render(_ context.Context, req pluginapi.RenderRequest, _ pluginapi.Host) (pluginapi.Media, error) {
+	kind, code := mediaLink(req.Link)
+	if code == "" {
+		return pluginapi.Media{}, nil
+	}
+	if kind == "p" && req.Kind != pluginapi.KindVideo && !hasCategory(req.Categories, pluginapi.CategoryTypeVideo) {
+		return pluginapi.Media{}, nil
+	}
+	if kind == "reels" {
+		kind = "reel"
+	}
+	return pluginapi.Media{EmbedSrc: "https://www.instagram.com/" + kind + "/" + code + "/embed/"}, nil
+}
+
+// Decorate classifies a video post as a video card, so its row shows the play
+// badge even when the stored thumbnail looks like a photo. A reel or tv link
+// always is a video; a /p/ link is one when fetch tagged the item type:video.
+func (Plugin) Decorate(_ context.Context, req pluginapi.DecorateRequest) ([]pluginapi.Decorated, error) {
+	out := make([]pluginapi.Decorated, 0, len(req.Items))
+	for i, it := range req.Items {
+		kind, _ := mediaLink(it.Link)
+		if kind == "" {
+			continue
+		}
+		if kind != "p" || hasCategory(it.Categories, pluginapi.CategoryTypeVideo) {
+			out = append(out, pluginapi.Decorated{Index: i, Kind: pluginapi.KindVideo})
+		}
+	}
+	return out, nil
+}
+
+func hasCategory(cats []string, want string) bool {
+	for _, c := range cats {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
+// mediaLink returns the post-type segment and shortcode of an Instagram media
+// URL, or "" when the URL is not one. Supported segments are /p/, /reel/,
+// /reels/ and /tv/.
+func mediaLink(raw string) (kind, code string) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", ""
+	}
+	return mediaLinkURL(u)
+}
+
+func mediaLinkURL(u *url.URL) (kind, code string) {
+	if u == nil || !isHost(u.Hostname()) {
+		return "", ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) != 2 {
+		return "", ""
+	}
+	kind = strings.ToLower(parts[0])
+	switch kind {
+	case "p", "reel", "reels", "tv":
+	default:
+		return "", ""
+	}
+	code = parts[1]
+	if code == "" {
+		return "", ""
+	}
+	for _, r := range code {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return "", ""
+		}
+	}
+	return kind, code
 }
 
 func isHost(host string) bool {
@@ -182,10 +268,19 @@ func handleFromURL(u *url.URL) string {
 // node is the subset of a Polaris timeline media node the scraper uses.
 type node struct {
 	PK          string `json:"pk"`
+	Typename    string `json:"__typename"`
 	ProductType string `json:"product_type"`
+	MediaType   int    `json:"media_type"`
 	Caption     *struct {
 		Text string `json:"text"`
 	} `json:"caption"`
+}
+
+// isVideo reports whether the grid node is a video: a reel, or any other node
+// Instagram marks as video media. A non-reel video keeps its /p/ permalink but
+// still plays in the modal through the embed player.
+func (n node) isVideo() bool {
+	return n.ProductType == "clips" || n.MediaType == 2 || n.Typename == "XIGPolarisVideoMedia"
 }
 
 // postsFromPage extracts the media nodes embedded in the page's Relay prefetch
@@ -254,6 +349,7 @@ func scanJSONObject(b []byte, start int) int {
 func itemFor(n node) pluginapi.Item {
 	code := shortcode(n.PK)
 	link := "https://www.instagram.com/p/" + code + "/"
+	video := n.isVideo()
 	if n.ProductType == "clips" {
 		link = "https://www.instagram.com/reel/" + code + "/"
 	}
@@ -270,13 +366,20 @@ func itemFor(n node) pluginapi.Item {
 		it.PublishedAt = t.UTC().Format("2006-01-02 15:04:05")
 	}
 	// The cdn thumbnail URLs are signed and expire, so store the stable media
-	// endpoint instead; it redirects to a fresh signed URL on load. The image
-	// also goes into the body: the grid markup has no caption/thumbnail split,
-	// so without it the item modal would show only the caption text.
+	// endpoint instead; it redirects to a fresh signed URL on load.
 	if code != "" {
 		it.ImageURL = "https://www.instagram.com/p/" + code + "/media/?size=l"
 	}
-	it.Summary = summaryHTML(it.ImageURL, caption)
+	if video {
+		// The embed player is the modal's media, so the body is the caption
+		// alone; the image stays the card thumbnail and the player poster.
+		it.Summary = summaryHTML("", caption)
+		it.Categories = []string{pluginapi.CategoryTypeVideo}
+	} else {
+		// The grid markup has no caption/thumbnail split, so the image also goes
+		// into the body; without it the modal would show only the caption text.
+		it.Summary = summaryHTML(it.ImageURL, caption)
+	}
 	return it
 }
 
